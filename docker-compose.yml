@@ -1,0 +1,273 @@
+version: '3.8'
+
+services:
+  # ============================================================================
+  # Infrastructure
+  # ============================================================================
+  
+  # Temporal Server
+  temporal:
+    image: temporalio/server:1.22.0
+    container_name: temporal-server
+    ports:
+      - "7233:7233"
+      - "8233:8233"  # Web UI
+    environment:
+      - DB=postgresql
+      - DB_PORT=5432
+      - POSTGRES_USER=temporal
+      - POSTGRES_PWD=temporal
+      - POSTGRES_SEEDS=temporal-db
+      - DYNAMIC_CONFIG_FILE_PATH=config/dynamicconfig/development.yaml
+    depends_on:
+      - temporal-db
+    networks:
+      - content-factory-network
+
+  # Temporal Web UI
+  temporal-web:
+    image: temporalio/web:1.22.0
+    container_name: temporal-web
+    ports:
+      - "8088:8088"
+    environment:
+      - TEMPORAL_GRPC_ENDPOINT=temporal:7233
+    depends_on:
+      - temporal
+    networks:
+      - content-factory-network
+
+  # Temporal PostgreSQL
+  temporal-db:
+    image: postgres:15-alpine
+    container_name: temporal-db
+    environment:
+      POSTGRES_USER: temporal
+      POSTGRES_PASSWORD: temporal
+      POSTGRES_DB: temporal
+    volumes:
+      - temporal-data:/var/lib/postgresql/data
+    networks:
+      - content-factory-network
+
+  # Redis (for Dapr State & Pub/Sub)
+  redis:
+    image: redis:7-alpine
+    container_name: content-factory-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    networks:
+      - content-factory-network
+
+  # Dapr Placement Service (for Actor support)
+  dapr-placement:
+    image: daprio/dapr:1.12.0
+    container_name: dapr-placement
+    command: ["./placement", "-port", "50006"]
+    ports:
+      - "50006:50006"
+    networks:
+      - content-factory-network
+
+  # ============================================================================
+  # Agent Services
+  # ============================================================================
+
+  # Scout Agent
+  scout-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: scout-agent
+    command: python main.py scout
+    ports:
+      - "8001:8001"
+    environment:
+      - DAPR_HTTP_PORT=3501
+      - DAPR_GRPC_PORT=50001
+      - TEMPORAL_HOST=temporal:7233
+      - REDIS_HOST=redis
+      - SCOUT_AGENT_PORT=8001
+    depends_on:
+      - redis
+      - temporal
+    networks:
+      - content-factory-network
+
+  scout-agent-dapr:
+    image: daprio/daprd:1.12.0
+    container_name: scout-agent-dapr
+    command: [
+      "./daprd",
+      "--app-id", "scout-agent",
+      "--app-port", "8001",
+      "--dapr-http-port", "3501",
+      "--dapr-grpc-port", "50001",
+      "--components-path", "/components",
+      "--placement-host-address", "dapr-placement:50006"
+    ]
+    volumes:
+      - ./config/dapr:/components
+    depends_on:
+      - scout-agent
+      - redis
+      - dapr-placement
+    network_mode: service:scout-agent
+
+  # Creator Agent
+  creator-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: creator-agent
+    command: python main.py creator
+    ports:
+      - "8002:8002"
+    environment:
+      - DAPR_HTTP_PORT=3502
+      - DAPR_GRPC_PORT=50002
+      - TEMPORAL_HOST=temporal:7233
+      - REDIS_HOST=redis
+      - CREATOR_AGENT_PORT=8002
+    depends_on:
+      - redis
+      - temporal
+    networks:
+      - content-factory-network
+
+  creator-agent-dapr:
+    image: daprio/daprd:1.12.0
+    container_name: creator-agent-dapr
+    command: [
+      "./daprd",
+      "--app-id", "creator-agent",
+      "--app-port", "8002",
+      "--dapr-http-port", "3502",
+      "--dapr-grpc-port", "50002",
+      "--components-path", "/components",
+      "--placement-host-address", "dapr-placement:50006"
+    ]
+    volumes:
+      - ./config/dapr:/components
+    depends_on:
+      - creator-agent
+      - redis
+      - dapr-placement
+    network_mode: service:creator-agent
+
+  # Distributor Agent
+  distributor-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: distributor-agent
+    command: python main.py distributor
+    ports:
+      - "8003:8003"
+    environment:
+      - DAPR_HTTP_PORT=3503
+      - DAPR_GRPC_PORT=50003
+      - TEMPORAL_HOST=temporal:7233
+      - REDIS_HOST=redis
+      - DISTRIBUTOR_AGENT_PORT=8003
+    depends_on:
+      - redis
+      - temporal
+    networks:
+      - content-factory-network
+
+  distributor-agent-dapr:
+    image: daprio/daprd:1.12.0
+    container_name: distributor-agent-dapr
+    command: [
+      "./daprd",
+      "--app-id", "distributor-agent",
+      "--app-port", "8003",
+      "--dapr-http-port", "3503",
+      "--dapr-grpc-port", "50003",
+      "--components-path", "/components",
+      "--placement-host-address", "dapr-placement:50006"
+    ]
+    volumes:
+      - ./config/dapr:/components
+    depends_on:
+      - distributor-agent
+      - redis
+      - dapr-placement
+    network_mode: service:distributor-agent
+
+  # ============================================================================
+  # Temporal Worker
+  # ============================================================================
+
+  temporal-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: temporal-worker
+    command: python main.py worker
+    environment:
+      - TEMPORAL_HOST=temporal:7233
+      - TEMPORAL_NAMESPACE=content-factory
+      - TEMPORAL_TASK_QUEUE=content-factory-queue
+    depends_on:
+      - temporal
+      - scout-agent
+      - creator-agent
+      - distributor-agent
+    networks:
+      - content-factory-network
+    deploy:
+      replicas: 2  # 启动 2 个 Worker 实例
+
+  # ============================================================================
+  # Monitoring (Optional)
+  # ============================================================================
+
+  # Prometheus
+  prometheus:
+    image: prom/prometheus:v2.47.0
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./config/prometheus:/etc/prometheus
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+    networks:
+      - content-factory-network
+    profiles:
+      - monitoring
+
+  # Grafana
+  grafana:
+    image: grafana/grafana:10.1.0
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./config/grafana/dashboards:/etc/grafana/provisioning/dashboards
+      - ./config/grafana/datasources:/etc/grafana/provisioning/datasources
+    depends_on:
+      - prometheus
+    networks:
+      - content-factory-network
+    profiles:
+      - monitoring
+
+networks:
+  content-factory-network:
+    driver: bridge
+
+volumes:
+  temporal-data:
+  redis-data:
+  prometheus-data:
+  grafana-data:
